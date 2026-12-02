@@ -1097,6 +1097,10 @@ public final class HLSVideoEngine: @unchecked Sendable {
 
     /// Coalesces burst seek restart requests (#35). Mutated only under `restartLock`.
     private var restartCoalescer = RestartCoalescer()
+    /// A restart at this index opens its gate at the next random-access point rather than re-aiming
+    /// below the boundary (`VideoSegmentProvider.foldReanchorContinuesRun`). Guarded by `restartLock`,
+    /// consumed by the restart that builds that index's producer.
+    private var restartOpensAtNextRandomAccess: Int?
 
     /// #65 wedge re-anchor storm guard (under `restartLock`). If AVPlayer never resumes requesting even
     /// after we re-anchor the producer on its real position, the producer re-wedges at the same spot;
@@ -2768,6 +2772,9 @@ public final class HLSVideoEngine: @unchecked Sendable {
             restartHandler: isLiveSession ? nil : { [weak self] idx in
                 self?.requestRestart(at: idx)
             },
+            continuousFoldRestartHandler: isLiveSession ? nil : { [weak self] idx in
+                self?.requestRestartOpeningAtNextRandomAccess(at: idx)
+            },
             // #358: a plan index no keyframe can open, asked for twice. Nothing downstream recovers
             // from it, so the session ends with an error the host can act on instead of a picture
             // that never moves again while the engine still reports playing.
@@ -4168,7 +4175,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// Allocate a new `HLSSegmentProducer` at the given segment index (initial bring-up and scrub restarts).
     func makeProducer(
         baseIndex: Int,
-        liveReopenOutputEndSeconds: Double? = nil
+        liveReopenOutputEndSeconds: Double? = nil,
+        reaimsBelowBoundary: Bool = true
     ) throws -> HLSSegmentProducer {
         guard let dem = demuxer, let cache = cache, let cfg = savedVideoConfig else {
             throw HLSVideoEngineError.notStarted
@@ -4234,7 +4242,9 @@ public final class HLSVideoEngine: @unchecked Sendable {
             videoFallbackDurationPts: videoFallbackDurationPts,
             audioFallbackDurationPts: audioFallbackDurationPts,
             restartTargetVideoPts: videoTarget,
-            boundaryClaimsRandomAccess: planBoundariesClaimRandomAccess,
+            // A plan that claims random access lets the gate re-aim below a boundary it cannot open on
+            // (AE#408); this producer's restart asked it not to (`requestRestartOpeningAtNextRandomAccess`).
+            boundaryClaimsRandomAccess: planBoundariesClaimRandomAccess && reaimsBelowBoundary,
             planBoundaryAxis: planBoundaryAxis,
             keyframeReachTicks: Array(planKeyframeReachTicks.dropFirst(min(baseIndex, planKeyframeReachTicks.count))),
             closedCaptionStreamIndex: closedCaptionStreamIndexForSession,
@@ -5524,6 +5534,20 @@ public final class HLSVideoEngine: @unchecked Sendable {
         restartLock.unlock()
     }
 
+    /// The #358 re-anchor of a folded index AVPlayer played on into: the new producer must not write
+    /// the stretch before the hole a second time, so its gate does not re-aim below the boundary.
+    func requestRestartOpeningAtNextRandomAccess(at idx: Int) {
+        restartLock.lock()
+        restartOpensAtNextRandomAccess = idx
+        restartLock.unlock()
+        EngineLog.emit(
+            "[HLSVideoEngine] #358 seg\(idx) reached by playing on: the restart opens at the next "
+            + "random-access point instead of re-aiming below the boundary",
+            category: .session
+        )
+        requestRestart(at: idx)
+    }
+
     func requestRestart(at idx: Int, authoritative: Bool = false) {
         // A sequential origin has no restart. performRestart's demuxer seek has nowhere to land
         // on a non-seekable pb, and it ignores that failure: the new producer would keep reading
@@ -5672,6 +5696,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
         let demuxerSuspectDead = mainDemuxerSuspectDead
         mainDemuxerSuspectDead = false
         let outgoingRunStart = pumpRunStartIndex
+        let opensAtNextRandomAccess = restartOpensAtNextRandomAccess == idx
+        restartOpensAtNextRandomAccess = nil
         restartLock.unlock()
 
         // AE#443: off `restartLock`, and before `old.stop()` releases the muxer its byte total is read
@@ -5805,7 +5831,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
             freshDemuxer.playIntentProvider = playIntentProvider   // and the pause bound its held connection is judged on (#377)
         }
         do {
-            let newProd = try makeProducer(baseIndex: idx)
+            let newProd = try makeProducer(baseIndex: idx, reaimsBelowBoundary: !opensAtNextRandomAccess)
             producer = newProd
             anchorShiftLock.lock()
             recutMark = recutMark?.installing(producerEpoch: newProd.epoch, at: idx)

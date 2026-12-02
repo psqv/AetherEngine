@@ -54,4 +54,25 @@ struct FoldedSegmentTargetTests {
         // raising it (which would restore the freeze) becomes a visible test break.
         #expect(HLSVideoEngine.foldsProvingUnrecoverableGap == 2)
     }
+
+    // A folded index reached by playing on: the segment before it already ran up to the media after
+    // the hole, so the re-anchor must not re-aim below the boundary and write that stretch again.
+    // On an Apple TV the duplicate audio left the sound at -38 dB, then silent, while the picture played.
+    @Test("Playing on into a folded index continues the run")
+    func playingOnContinuesRun() {
+        #expect(VideoSegmentProvider.foldReanchorContinuesRun(index: 297, previousTarget: 296))
+    }
+
+    @Test("Seeking onto a folded index starts a fresh run")
+    func seekStartsFreshRun() {
+        #expect(!VideoSegmentProvider.foldReanchorContinuesRun(index: 297, previousTarget: 120))
+        #expect(!VideoSegmentProvider.foldReanchorContinuesRun(index: 297, previousTarget: 300))
+        #expect(!VideoSegmentProvider.foldReanchorContinuesRun(index: 297, previousTarget: 297))
+    }
+
+    @Test("The first request of a session is not a continuation")
+    func firstRequestIsFresh() {
+        #expect(!VideoSegmentProvider.foldReanchorContinuesRun(index: 0, previousTarget: -1))
+    }
 }
+

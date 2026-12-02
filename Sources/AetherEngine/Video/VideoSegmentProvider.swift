@@ -873,6 +873,10 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
 
     /// Synchronous teardown + relaunch at the given absolute segment index.
     private let restartHandler: ((Int) -> Void)?
+    /// The #358 re-anchor of a folded index AVPlayer reached by playing on into it (see
+    /// `foldReanchorContinuesRun`): relaunches there with the gate opening at the next random-access
+    /// point instead of re-aiming below the boundary. nil falls back to `restartHandler`.
+    private let continuousFoldRestartHandler: ((Int) -> Void)?
     /// Called with a plan index the consumer wants and no pump will ever open (#358).
     private let unrecoverableGapHandler: ((Int) -> Void)?
     /// True while the engine's restart coalescer has an in-flight run (#93 residual): waiting
@@ -1149,6 +1153,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         blockingReloadOverride: Bool? = nil,
         liveCadencePolicy: LiveCadencePolicy? = nil,
         restartHandler: ((Int) -> Void)? = nil,
+        continuousFoldRestartHandler: ((Int) -> Void)? = nil,
         unrecoverableGapHandler: ((Int) -> Void)? = nil,
         restartActivity: (() -> Bool)? = nil,
         activeProducerBase: (() -> Int?)? = nil,
@@ -1208,6 +1213,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         self.audioIsAtmosStreamCopy = audioIsAtmosStreamCopy
         self.videoLayout = videoLayout
         self.restartHandler = restartHandler
+        self.continuousFoldRestartHandler = continuousFoldRestartHandler
         self.unrecoverableGapHandler = unrecoverableGapHandler
         self.restartActivity = restartActivity
         self.activeProducerBase = activeProducerBase
@@ -1821,6 +1827,26 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         return index != previousTarget
     }
 
+    /// Whether AVPlayer reached a folded index by playing on into it, rather than by seeking there.
+    ///
+    /// The fold that put the index out of reach also put everything AVPlayer has played so far into
+    /// the segment before it: the cutter kept writing that segment until the next random-access point
+    /// arrived, so its bytes run continuously up to the media after the hole. A re-anchor that re-aims
+    /// the gate below the boundary (AE#408) then writes that same stretch a second time, and AVPlayer,
+    /// in the middle of a run, receives seconds of video and audio it has already enqueued. The picture
+    /// absorbs the overlap; the sound does not. Measured on an Apple TV 4K (2nd generation) with a
+    /// Matroska file whose clusters around 1188 s read as zeros: the first such re-anchor left the
+    /// output at about -38 dB with dropouts, the second at -120 dB for the rest of the session, while
+    /// the picture played on. Opening at the next random-access point and pinning it to the advertised
+    /// start writes only what comes after the hole, which is the late-gate case the shift already
+    /// carries (AE#418).
+    ///
+    /// A seek, by contrast, starts a fresh run, so covering the boundary from below is what the
+    /// landing needs and the re-aim stays.
+    static func foldReanchorContinuesRun(index: Int, previousTarget: Int) -> Bool {
+        previousTarget >= 0 && index == previousTarget + 1
+    }
+
     static func foldedTargetDecision(folds: Int, alreadyReanchoredHere: Bool) -> FoldedTargetDecision {
         guard folds > 0 else { return .wait }
         if folds >= HLSVideoEngine.foldsProvingUnrecoverableGap { return .fail }
@@ -1884,7 +1910,12 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
                     category: .session
                 )
                 lastRestartIndex = index
-                restart(index)
+                if Self.foldReanchorContinuesRun(index: index, previousTarget: previousTarget),
+                   let continuous = continuousFoldRestartHandler {
+                    continuous(index)
+                } else {
+                    restart(index)
+                }
                 cache.resetHighWaterForRestart()
                 return
             }
