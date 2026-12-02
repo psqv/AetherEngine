@@ -54,12 +54,18 @@ struct FragmentVideoEndTests {
         #expect(HLSVideoEngine.continuationStartSeconds(advertised: 100, previousSegmentEnd: 98.6) == 98.6)
     }
 
+    @Test("Also when an earlier repair let the segment before it run past the advertised start")
+    func continuesPastAdvertisedStart() {
+        // Field file, second damaged stretch: seg326 ended at 1314.6 s, seg327 is advertised at 1308 s.
+        #expect(HLSVideoEngine.continuationStartSeconds(advertised: 1308, previousSegmentEnd: 1314.6) == 1314.6)
+    }
+
     @Test("Without a usable end the advertised start stands")
     func keepsAdvertisedStart() {
         #expect(HLSVideoEngine.continuationStartSeconds(advertised: 100, previousSegmentEnd: nil) == 100)
         #expect(HLSVideoEngine.continuationStartSeconds(advertised: 100, previousSegmentEnd: 100) == 100)
-        #expect(HLSVideoEngine.continuationStartSeconds(advertised: 100, previousSegmentEnd: 104) == 100)
         #expect(HLSVideoEngine.continuationStartSeconds(advertised: 100, previousSegmentEnd: 40) == 100)
+        #expect(HLSVideoEngine.continuationStartSeconds(advertised: 100, previousSegmentEnd: 160) == 100)
         #expect(HLSVideoEngine.continuationStartSeconds(advertised: 100, previousSegmentEnd: .nan) == 100)
     }
 }

@@ -4173,13 +4173,17 @@ public final class HLSVideoEngine: @unchecked Sendable {
     // MARK: - Producer construction + restart
 
     /// Allocate a new `HLSSegmentProducer` at the given segment index (initial bring-up and scrub restarts).
-    /// Where a rebuilt segment's timeline starts: its advertised start, unless AVPlayer played on into it
-    /// and the segment before it ended earlier, in which case the timeline continues from that end so no
-    /// stretch of it is left empty (`FragmentVideoEnd`). An end at or past the advertised start, or more
-    /// than one plan step below it, is not a continuation this repair knows and keeps the advertised start.
+    /// Where a rebuilt segment's timeline starts: where the segment before it ended, when AVPlayer played
+    /// on into it (`FragmentVideoEnd`), so that its run neither waits across an empty stretch nor is handed
+    /// one it already played. That end can sit on either side of the advertised start: short of it when
+    /// the hole cut the segment off, past it when an earlier repair in the same run moved the item axis
+    /// and the cutter kept writing into the segment until the hole (the field file's second damaged
+    /// stretch ended seg326 at 1314.6 s against seg327's advertised 1308 s, and a pin to 1308 s ran the
+    /// timeline 6.6 s backwards). An end further than `maxContinuationGapSeconds` either way is not one
+    /// this repair knows and keeps the advertised start.
     static func continuationStartSeconds(advertised: Double, previousSegmentEnd: Double?) -> Double {
-        guard let end = previousSegmentEnd, end.isFinite, end < advertised,
-              advertised - end <= maxContinuationGapSeconds else { return advertised }
+        guard let end = previousSegmentEnd, end.isFinite,
+              abs(advertised - end) <= maxContinuationGapSeconds else { return advertised }
         return end
     }
 
