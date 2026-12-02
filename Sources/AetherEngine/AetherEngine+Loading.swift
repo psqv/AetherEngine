@@ -1141,6 +1141,12 @@ extension AetherEngine {
         // nudge AVPlayer: a zero-tolerance seek to its own position rebuilds AVFoundation's loading
         // pipeline (the effect a manual back-out had). Opens the spurious-pause window too, since
         // the nudge can bounce the transport state.
+        session.onSkipPastDamage = { [weak self] sourceSeconds in
+            self?.hop(for: generation) { [weak self] in
+                guard let self else { return }
+                await self.seek(to: sourceSeconds - self.sourcePresentationOrigin)
+            }
+        }
         session.onConsumerReengageNeeded = { [weak self] position in
             self?.hop(for: generation) { [weak self] in
                 guard let self else { return }

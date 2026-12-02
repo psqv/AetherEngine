@@ -1175,6 +1175,42 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// host to re-engage the consumer (zero-tolerance nudge seek, the same effect a manual
     /// back-out had). Fired at most once per re-anchor attempt; the re-anchor cap bounds the storm.
     var onConsumerReengageNeeded: (@Sendable (Double) -> Void)?
+
+    /// Asks the host to seek AVPlayer to this source time, past a hole in the source that AVPlayer
+    /// played on into (`VideoSegmentProvider.foldReanchorContinuesRun`).
+    var onSkipPastDamage: (@Sendable (Double) -> Void)?
+
+    /// Where playback resumes past a folded index: the segment after the one the fold landed in. The
+    /// cutter opened that one on the first keyframe behind the hole, somewhere inside its plan span, so
+    /// it starts late and with no media at its advertised start; the next one starts on its own plan
+    /// boundary, a random-access point the plan was built on. nil when the plan has nothing past it.
+    static func skipTargetIndex(folded index: Int, segmentCount: Int, isFolded: (Int) -> Bool) -> Int? {
+        var landed = index + 1
+        while landed < segmentCount, isFolded(landed) { landed += 1 }
+        let target = landed + 1
+        return target < segmentCount ? target : nil
+    }
+
+    func skipPastFold(at idx: Int) {
+        restartLock.lock()
+        let boundaries = segmentPlan.map { Double($0.startPts) * sourceVideoTbSeconds }
+        restartLock.unlock()
+        let cache = self.cache
+        guard sourceVideoTbSeconds > 0,
+              let target = Self.skipTargetIndex(folded: idx, segmentCount: boundaries.count,
+                                                isFolded: { (cache?.foldCount($0) ?? 0) > 0 }) else {
+            EngineLog.emit("[HLSVideoEngine] #358 seg\(idx): nothing past the damage to skip to; re-anchoring there",
+                           category: .session)
+            requestRestart(at: idx)
+            return
+        }
+        EngineLog.emit(
+            "[HLSVideoEngine] #358 seg\(idx): skipping the damage to seg\(target) at "
+            + String(format: "%.3f", boundaries[target]) + "s",
+            category: .session
+        )
+        onSkipPastDamage?(boundaries[target])
+    }
     static let consumerReengageGraceSeconds: TimeInterval = 6.0
 
     /// Locked snapshot/compare of the session epoch so detached watchdogs can verify the session
@@ -2767,6 +2803,9 @@ public final class HLSVideoEngine: @unchecked Sendable {
             liveCadencePolicy: liveCadencePolicy,
             restartHandler: isLiveSession ? nil : { [weak self] idx in
                 self?.requestRestart(at: idx)
+            },
+            continuousFoldHandler: isLiveSession ? nil : { [weak self] idx in
+                self?.skipPastFold(at: idx)
             },
             // #358: a plan index no keyframe can open, asked for twice. Nothing downstream recovers
             // from it, so the session ends with an error the host can act on instead of a picture
