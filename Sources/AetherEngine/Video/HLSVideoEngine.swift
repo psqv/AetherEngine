@@ -1180,6 +1180,29 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// played on into (`VideoSegmentProvider.foldReanchorContinuesRun`).
     var onSkipPastDamage: (@Sendable (Double) -> Void)?
 
+    /// A damaged stretch of the source ahead of the playhead, on the item axis: where it starts, and the
+    /// start of the first plan segment after it, which opens on a random-access point the plan was built
+    /// on. The host seeks there when its playhead reaches the stretch (`AetherEngine.damagedStretches`).
+    var onDamagedStretch: (@Sendable (_ fromItemSeconds: Double, _ resumeItemSeconds: Double) -> Void)?
+
+    /// The first plan segment start at or after `itemSeconds`, nil past the plan's end.
+    static func resumeItemSeconds(after itemSeconds: Double, segmentStarts: [Double]) -> Double? {
+        segmentStarts.first { $0 >= itemSeconds }
+    }
+
+    func noteDamagedStretch(fromItemSeconds from: Double, toItemSeconds to: Double) {
+        restartLock.lock()
+        let starts = segmentPlan.map(\.startSeconds)
+        restartLock.unlock()
+        guard let resume = Self.resumeItemSeconds(after: to, segmentStarts: starts) else { return }
+        EngineLog.emit(
+            "[HLSVideoEngine] damaged stretch at " + String(format: "%.3f-%.3f", from, to)
+            + "s; playback will skip to " + String(format: "%.3f", resume) + "s when it gets there",
+            category: .session
+        )
+        onDamagedStretch?(from, resume)
+    }
+
     /// Where playback resumes past a folded index: the segment after the one the fold landed in. The
     /// cutter opened that one on the first keyframe behind the hole, somewhere inside its plan span, so
     /// it starts late and with no media at its advertised start; the next one starts on its own plan
@@ -4313,6 +4336,9 @@ public final class HLSVideoEngine: @unchecked Sendable {
         prod.sourceAnnouncesDiscontinuities = liveSourceAnnouncesDiscontinuities
         prod.onFirstHDR10PlusDetected = { [weak self] in
             self?.notifyHDR10PlusOnce()
+        }
+        prod.onAudioHole = { [weak self] from, to in
+            self?.noteDamagedStretch(fromItemSeconds: from, toItemSeconds: to)
         }
         prod.onVideoShiftKnown = { [weak self] shiftPts, firstItemTfdtPts, normalizationShiftPts in
             self?.handleVideoShiftKnown(

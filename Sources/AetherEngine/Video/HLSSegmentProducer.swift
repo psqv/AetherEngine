@@ -1412,6 +1412,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// its shift applies. Everything below it on the item axis was muxed by an earlier producer under an earlier
     /// shift and may still be in AVPlayer's buffer, so a consumer needs the pair, not the shift alone (#260).
     var onVideoShiftKnown: (@Sendable (_ shiftPts: Int64, _ firstItemTfdtPts: Int64, _ normalizationShiftPts: Int64) -> Void)?
+    /// A hole in a file's audio, on the item axis in seconds, found while muxing (`fillAudioHole`).
+    var onAudioHole: (@Sendable (_ fromItemSeconds: Double, _ toItemSeconds: Double) -> Void)?
 
     /// Fires at live program boundary with updated videoShiftPts and seamOutputSeconds (AVPlayer clock position of the seam).
     /// Distinct from onVideoShiftKnown: the new shift is at the producer edge, AVPlayer renders it buffer+holdback later.
@@ -5210,6 +5212,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         })
         let from = Double(span.start) * av_q2d(audioTb)
         let to = Double(span.end) * av_q2d(audioTb)
+        onAudioHole?(from, to)
         switch outcome {
         case .unavailable(let reason):
             EngineLog.emit("[HLSSegmentProducer] audio hole \(String(format: "%.3f", from))-\(String(format: "%.3f", to))s "

@@ -34,3 +34,29 @@ struct AudioHoleFillTests {
         #expect(HLSSegmentProducer.audioHoleSpan(writtenEnd: 0, nextDts: 48000 * 601, timeBase: tb48k) == nil)
     }
 }
+
+// Played through, a filled hole still let the sound and subtitles drift slightly from the picture by
+// the fifth damaged stretch of the field file on an Apple TV; a seek past each one, taken when the
+// playhead arrives, is the fresh run that kept them together at the folded ones.
+@Suite("Skipping a damaged stretch")
+struct DamagedStretchSkipTests {
+
+    @Test("Playback resumes at the first plan segment that starts after the hole")
+    func resumesAtNextSegment() {
+        let starts = stride(from: 1700.0, through: 1740, by: 4).map { $0 }
+        // Field file, 28:35: hole 1714.517-1717.568 s, next segment at 1720 s.
+        #expect(HLSVideoEngine.resumeItemSeconds(after: 1717.568, segmentStarts: starts) == 1720)
+        // A hole ending on a boundary resumes right there.
+        #expect(HLSVideoEngine.resumeItemSeconds(after: 1716, segmentStarts: starts) == 1716)
+        #expect(HLSVideoEngine.resumeItemSeconds(after: 1741, segmentStarts: starts) == nil)
+    }
+
+    @Test("The skip is taken a quarter second before the hole, and only until the resume point")
+    func reachedWindow() {
+        let stretch = AetherEngine.DamagedStretch(from: 1714.517, resume: 1720)
+        #expect(!stretch.reached(atItemSeconds: 1714.2))
+        #expect(stretch.reached(atItemSeconds: 1714.3))
+        #expect(stretch.reached(atItemSeconds: 1716))
+        #expect(!stretch.reached(atItemSeconds: 1720))
+    }
+}
