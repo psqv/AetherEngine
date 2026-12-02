@@ -928,6 +928,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
     /// Dynamic PTS shift = firstActualDts - desiredFirstTfdt; Int64.min = not yet computed.
     private var videoShiftPts: Int64 = Int64.min
+    /// Source PTS of the video keyframe being routed while it may open a segment; nil otherwise.
+    private var foldOpeningSourcePts: Int64?
+
+    /// `videoShiftPts` in seconds: what this producer's bytes add to an item-axis time to name the source
+    /// time they came from. nil before its video gate opened. Written on the pump thread, so read it only
+    /// once the pump has finished (`waitForFinish`).
+    var finishedVideoShiftSeconds: Double? {
+        guard videoShiftPts != Int64.min, sourceVideoTbSeconds > 0 else { return nil }
+        return Double(videoShiftPts) * sourceVideoTbSeconds
+    }
     private var audioShiftPts: Int64 = Int64.min
     /// AE#1109: set once this producer adopted a segment; the first one opened its epoch.
     private var adoptedFirstSegment = false
@@ -2669,7 +2679,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
         // gap into a consumer that waits forever, so record them for the wedge handler.
         if !isLive, newIdx > currentMuxerSegmentIndex + 1 {
             let folded = (currentMuxerSegmentIndex + 1)..<newIdx
-            cache.noteFolded(folded)
+            cache.noteFolded(folded, resumesAtSourceSeconds: foldOpeningSourcePts.flatMap {
+                sourceVideoTbSeconds > 0 ? Double($0) * sourceVideoTbSeconds : nil
+            })
             if folded.count > SegmentCache.maxFoldRunLength {
                 // #369: a leap this wide is not a long GOP, a timeline jump escaped the rebase.
                 EngineLog.emit(
@@ -4881,6 +4893,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                 category: .session
                             )
                         }
+                        // A keyframe that skips plan indices names where media resumes after them.
+                        foldOpeningSourcePts = (prev.pointee.flags & AV_PKT_FLAG_KEY) != 0
+                            && prev.pointee.pts != Int64.min
+                            ? prev.pointee.pts &+ (videoShiftPts == Int64.min ? 0 : videoShiftPts) : nil
+                        defer { foldOpeningSourcePts = nil }
                         if let muxer = ensureMuxer(forSegmentIndex: prevSeg) {
                             // AE#412: a cold arrival can only start a decode run on a random-access
                             // point, so what a segment is worth to one is where its first sync sample

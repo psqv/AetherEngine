@@ -4186,11 +4186,18 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// A segment the cutter folded was cut short by at most the stretch before its boundary.
     static let maxContinuationGapSeconds: Double = 30
 
+    /// Where a producer rebuilding a folded index AVPlayer played on into picks up: the end of the
+    /// segment before it on the item axis, and the source time those bytes had reached.
+    struct ProducerContinuation: Equatable, Sendable {
+        let itemSeconds: Double
+        let sourceSeconds: Double
+    }
+
     func makeProducer(
         baseIndex: Int,
         liveReopenOutputEndSeconds: Double? = nil,
         reaimsBelowBoundary: Bool = true,
-        continuesAtItemSeconds: Double? = nil
+        continuation: ProducerContinuation? = nil
     ) throws -> HLSSegmentProducer {
         guard let dem = demuxer, let cache = cache, let cfg = savedVideoConfig else {
             throw HLSVideoEngineError.notStarted
@@ -4215,16 +4222,22 @@ public final class HLSVideoEngine: @unchecked Sendable {
                 av_rescale_q(desiredVideoTfdt, cfg.timeBase, $0.sourceTimeBase)
             } ?? 0
         } else if baseIndex > 0, baseIndex < segmentPlan.count {
-            videoTarget = segmentPlan[baseIndex].startPts
+            let advertisedStart = segmentPlan[baseIndex].startSeconds
+            let continuing = continuation.flatMap { candidate -> ProducerContinuation? in
+                Self.continuationStartSeconds(advertised: advertisedStart, previousSegmentEnd: candidate.itemSeconds)
+                    == advertisedStart ? nil : candidate
+            }
+            videoTarget = continuing.flatMap { candidate -> Int64? in
+                guard sourceVideoTbSeconds > 0, candidate.sourceSeconds.isFinite else { return nil }
+                return Int64((candidate.sourceSeconds / sourceVideoTbSeconds).rounded())
+            } ?? segmentPlan[baseIndex].startPts
             // The produced timeline continues at the segment's ADVERTISED item-axis start, never at
             // its (possibly backed-off) source boundary: `startPts` is a gate/seek target chosen to sit
             // at-or-below the segment's IRAP (AE#268), while `startSeconds` is what the playlist told
             // AVPlayer this segment starts at. Identical for the keyframe and uniform plans, where the
             // boundary is the item-axis start plus the anchor.
             desiredVideoTfdt = sourceVideoTbSeconds > 0
-                ? Int64((Self.continuationStartSeconds(
-                    advertised: segmentPlan[baseIndex].startSeconds,
-                    previousSegmentEnd: continuesAtItemSeconds) / sourceVideoTbSeconds).rounded())
+                ? Int64(((continuing?.itemSeconds ?? advertisedStart) / sourceVideoTbSeconds).rounded())
                 : segmentPlan[baseIndex].startPts - firstKeyframePts
             // Rescale into source audio TB (not bridge.inputTimeBase=1/48000). The pre-fix bug
             // was FLAC-bridge-only: shift=-152485195 (off by 48x); stream-copy unaffected.
@@ -5803,14 +5816,51 @@ public final class HLSVideoEngine: @unchecked Sendable {
             }
         }
 
+        // AVPlayer is in the middle of a run here, so the rebuilt segment continues where the one
+        // before the fold ended, both on the item axis (where its timeline starts) and in the source
+        // (where its reading starts), rather than at its own advertised start. The source end is the
+        // item end plus the outgoing producer's shift: an earlier repair in the same run already moved
+        // the two apart, and reading from the plan's source boundary then wrote seconds AVPlayer had
+        // already played a second time (the second damaged stretch of the field file, ~1316 s).
+        var continuation: ProducerContinuation?
+        if opensAtNextRandomAccess, idx > 0, let cache,
+           let previous = cache.peek(index: idx - 1),
+           let initSegment = cache.fetchInit(timeout: 0.5),
+           let itemEnd = FragmentVideoEnd.seconds(initSegment: initSegment, segment: previous) {
+            let shift = old?.finishedVideoShiftSeconds ?? 0
+            // Read on from where those bytes reached, or from the keyframe the outgoing pump found after
+            // the hole, whichever is later. Seeking straight onto that keyframe keeps the demuxer from
+            // reading through the damage, whose guessed decode times put the first frame after it
+            // seconds early (a 9.4 s lead, and the audio gate opened 9.3 s after the video one).
+            let reached = itemEnd + shift
+            let resume = cache.foldResumeSourceSeconds(idx).map { Swift.max($0, reached) } ?? reached
+            continuation = ProducerContinuation(itemSeconds: itemEnd, sourceSeconds: resume)
+            let dropped = cache.dropResident(above: idx)
+            if dropped > 0 {
+                EngineLog.emit(
+                    "[HLSVideoEngine] #358 seg\(idx) continuation moves the axis: dropped \(dropped) "
+                    + "resident segment(s) above it, cut on the old one",
+                    category: .session
+                )
+            }
+        }
+        EngineLog.emit(
+            "[HLSVideoEngine] #358 seg\(idx) continuation: "
+            + (continuation.map { String(format: "item %.3fs, source %.3fs", $0.itemSeconds, $0.sourceSeconds) }
+               ?? (opensAtNextRandomAccess ? "end of seg\(idx - 1) unreadable, advertised start" : "none")),
+            category: .session
+        )
         // Seek to the exact video-stream plan timestamp with the target as the lower bound. A
         // global time seek can choose a much earlier sync point in a multi-stream MP4 (#191).
         // Seek outside restartLock (network-bound). Concurrent stop() calls markClosed() so the
         // seek fails fast instead of racing teardown.
         let seekStart = DispatchTime.now()
         // Disc plans use folded multi-clip timestamps that are not valid raw seek targets.
-        if activeDem.isDiscSource || !activeDem.seek(to: targetStartPts, streamIndex: videoStreamIndex) {
-            let absoluteTargetSeconds = Double(targetStartPts) * Double(videoTb.num) / Double(videoTb.den)
+        // A continuation reads on from where AVPlayer's run left the source, not from the plan boundary.
+        let seekPts = continuation.map { Int64(($0.sourceSeconds * Double(videoTb.den) / Double(videoTb.num)).rounded()) }
+            ?? targetStartPts
+        if activeDem.isDiscSource || !activeDem.seek(to: seekPts, streamIndex: videoStreamIndex) {
+            let absoluteTargetSeconds = Double(seekPts) * Double(videoTb.num) / Double(videoTb.den)
             activeDem.seek(to: absoluteTargetSeconds)
         }
         // AE#782: after the seek, so a container whose seek reads (a TS bisection) spends none of it.
@@ -5847,17 +5897,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
             freshDemuxer.playIntentProvider = playIntentProvider   // and the pause bound its held connection is judged on (#377)
         }
         do {
-            // AVPlayer is in the middle of a run here, so the rebuilt segment continues where the one
-            // before the fold ended rather than at its own advertised start (`FragmentVideoEnd`).
-            let continuesAt: Double? = opensAtNextRandomAccess
-                ? cache.flatMap { cache in
-                    guard idx > 0, let previous = cache.peek(index: idx - 1),
-                          let initSegment = cache.fetchInit(timeout: 0.5) else { return nil }
-                    return FragmentVideoEnd.seconds(initSegment: initSegment, segment: previous)
-                }
-                : nil
             let newProd = try makeProducer(baseIndex: idx, reaimsBelowBoundary: !opensAtNextRandomAccess,
-                                           continuesAtItemSeconds: continuesAt)
+                                           continuation: continuation)
             producer = newProd
             anchorShiftLock.lock()
             recutMark = recutMark?.installing(producerEpoch: newProd.epoch, at: idx)

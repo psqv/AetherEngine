@@ -146,6 +146,7 @@ final class SegmentCache: @unchecked Sendable {
     /// Plan index -> how many pumps passed it without opening a segment (#358). Survives producer
     /// restarts on purpose: the repeat across a restart is the signal.
     private var foldCounts: [Int: Int] = [:]
+    private var foldResumes: [Int: Double] = [:]
     /// AE#1109: how each stored segment was written. Read only together with `entries`, so a value
     /// left behind by an eviction is never consulted, and every path that stores an index sets it.
     private var lineages: [Int: SegmentLineage] = [:]
@@ -1218,13 +1219,22 @@ final class SegmentCache: @unchecked Sendable {
     /// #369: runs wider than `maxFoldRunLength` count too, the #358 arms exist precisely for a
     /// consumer that requests a folded index, and the widest folds are the ones most certain to
     /// produce such a request. Memory is one Int per folded index, bounded by the plan size.
-    func noteFolded(_ indices: Range<Int>) {
+    func noteFolded(_ indices: Range<Int>, resumesAtSourceSeconds resume: Double? = nil) {
         guard !indices.isEmpty else { return }
         condition.lock()
         defer { condition.unlock() }
         for index in indices where entries[index] == nil {
             foldCounts[index, default: 0] += 1
+            if let resume { foldResumes[index] = resume }
         }
+    }
+
+    /// Source time of the keyframe that opened the segment after a fold, recorded against each index
+    /// the fold skipped: the first media a rebuild of that index can read without crossing the hole.
+    func foldResumeSourceSeconds(_ index: Int) -> Double? {
+        condition.lock()
+        defer { condition.unlock() }
+        return foldResumes[index]
     }
 
     func indexRange() -> (Int, Int)? {
@@ -1417,6 +1427,31 @@ final class SegmentCache: @unchecked Sendable {
         try? FileManager.default.removeItem(at: url)
         onResidentSetChanged?()
         return true
+    }
+
+    /// Evicts every resident segment above `index` the consumer has not asked for yet, and returns how
+    /// many went. For a restart that continues AVPlayer's run on a new axis (`ProducerContinuation`):
+    /// what an earlier producer cut ahead of it sits on the old axis, and served next to the new
+    /// producer's bytes it left a gap and an overlap at the next damaged stretch of the same file.
+    @discardableResult
+    func dropResident(above index: Int) -> Int {
+        condition.lock()
+        guard !closed else { condition.unlock(); return 0 }
+        let doomed = entries.keys.filter { $0 > index && $0 > currentTargetIndex }
+        var urls: [URL] = []
+        for k in doomed {
+            if let url = entries.removeValue(forKey: k) { urls.append(url) }
+            _totalBytes -= entryBytes.removeValue(forKey: k) ?? 0
+            videoReaches.removeValue(forKey: k)
+            lineages.removeValue(forKey: k)
+            foldCounts.removeValue(forKey: k)
+            _evictionCount += 1
+        }
+        if !doomed.isEmpty { condition.broadcast() }
+        condition.unlock()
+        for url in urls { try? FileManager.default.removeItem(at: url) }
+        if !doomed.isEmpty { onResidentSetChanged?() }
+        return doomed.count
     }
 
     /// AE#1109: sleeps until anything changes in the cache (a store, an eviction, a new consumer
