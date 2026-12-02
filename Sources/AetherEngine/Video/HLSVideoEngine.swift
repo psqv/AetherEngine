@@ -4173,10 +4173,24 @@ public final class HLSVideoEngine: @unchecked Sendable {
     // MARK: - Producer construction + restart
 
     /// Allocate a new `HLSSegmentProducer` at the given segment index (initial bring-up and scrub restarts).
+    /// Where a rebuilt segment's timeline starts: its advertised start, unless AVPlayer played on into it
+    /// and the segment before it ended earlier, in which case the timeline continues from that end so no
+    /// stretch of it is left empty (`FragmentVideoEnd`). An end at or past the advertised start, or more
+    /// than one plan step below it, is not a continuation this repair knows and keeps the advertised start.
+    static func continuationStartSeconds(advertised: Double, previousSegmentEnd: Double?) -> Double {
+        guard let end = previousSegmentEnd, end.isFinite, end < advertised,
+              advertised - end <= maxContinuationGapSeconds else { return advertised }
+        return end
+    }
+
+    /// A segment the cutter folded was cut short by at most the stretch before its boundary.
+    static let maxContinuationGapSeconds: Double = 30
+
     func makeProducer(
         baseIndex: Int,
         liveReopenOutputEndSeconds: Double? = nil,
-        reaimsBelowBoundary: Bool = true
+        reaimsBelowBoundary: Bool = true,
+        continuesAtItemSeconds: Double? = nil
     ) throws -> HLSSegmentProducer {
         guard let dem = demuxer, let cache = cache, let cfg = savedVideoConfig else {
             throw HLSVideoEngineError.notStarted
@@ -4208,7 +4222,9 @@ public final class HLSVideoEngine: @unchecked Sendable {
             // AVPlayer this segment starts at. Identical for the keyframe and uniform plans, where the
             // boundary is the item-axis start plus the anchor.
             desiredVideoTfdt = sourceVideoTbSeconds > 0
-                ? Int64((segmentPlan[baseIndex].startSeconds / sourceVideoTbSeconds).rounded())
+                ? Int64((Self.continuationStartSeconds(
+                    advertised: segmentPlan[baseIndex].startSeconds,
+                    previousSegmentEnd: continuesAtItemSeconds) / sourceVideoTbSeconds).rounded())
                 : segmentPlan[baseIndex].startPts - firstKeyframePts
             // Rescale into source audio TB (not bridge.inputTimeBase=1/48000). The pre-fix bug
             // was FLAC-bridge-only: shift=-152485195 (off by 48x); stream-copy unaffected.
@@ -5831,7 +5847,17 @@ public final class HLSVideoEngine: @unchecked Sendable {
             freshDemuxer.playIntentProvider = playIntentProvider   // and the pause bound its held connection is judged on (#377)
         }
         do {
-            let newProd = try makeProducer(baseIndex: idx, reaimsBelowBoundary: !opensAtNextRandomAccess)
+            // AVPlayer is in the middle of a run here, so the rebuilt segment continues where the one
+            // before the fold ended rather than at its own advertised start (`FragmentVideoEnd`).
+            let continuesAt: Double? = opensAtNextRandomAccess
+                ? cache.flatMap { cache in
+                    guard idx > 0, let previous = cache.peek(index: idx - 1),
+                          let initSegment = cache.fetchInit(timeout: 0.5) else { return nil }
+                    return FragmentVideoEnd.seconds(initSegment: initSegment, segment: previous)
+                }
+                : nil
+            let newProd = try makeProducer(baseIndex: idx, reaimsBelowBoundary: !opensAtNextRandomAccess,
+                                           continuesAtItemSeconds: continuesAt)
             producer = newProd
             anchorShiftLock.lock()
             recutMark = recutMark?.installing(producerEpoch: newProd.epoch, at: idx)
